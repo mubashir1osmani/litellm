@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from itertools import chain, islice
 from types import MappingProxyType
@@ -31,6 +32,16 @@ DEFAULT_TOO_LONG_TTL_SECONDS: Final = 3600.0
 
 class Embedder(Protocol):
     def __call__(self, texts: Sequence[str]) -> Awaitable[Sequence[Vector]]: ...
+
+
+SpendMetadataScope: TypeAlias = AbstractAsyncContextManager[Mapping[str, object]]
+SearchSpendMetadata: TypeAlias = Callable[[str, Mapping[str, object]], SpendMetadataScope]
+
+
+def search_spend_scope(
+    scope_for: SearchSpendMetadata | None, model: str, inference: Mapping[str, object]
+) -> SpendMetadataScope:
+    return nullcontext(MappingProxyType({})) if scope_for is None else scope_for(model, inference)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,26 +100,32 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 
 
 def router_embedder(
-    router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    router: Router,
+    embedding_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> Embedder:
     """Embeds through the router after the same key rate-limit, budget and guardrail pre-call hooks /embeddings runs."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
-        request: Final = {
-            "model": embedding_model,
-            "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
-        }
-        processed: Final = _EmbeddingRequest.model_validate(
-            await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
+        inference: Final = {"model": embedding_model, "input": list(texts)}
+        async with search_spend_scope(spend_metadata_for, embedding_model, inference) as spend_metadata:
+            request: Final = {
+                **inference,
+                "metadata": {**embedding_spend_metadata(user_api_key_dict), **spend_metadata},
+            }
+            processed: Final = _EmbeddingRequest.model_validate(
+                await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
+                )
             )
-        )
-        response: Final = await router.aembedding(
-            model=processed.model,
-            input=list(processed.input),
-            metadata=processed.metadata,
-        )
+            response: Final = await router.aembedding(
+                model=processed.model,
+                input=list(processed.input),
+                metadata=processed.metadata,
+            )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
 
     return embed

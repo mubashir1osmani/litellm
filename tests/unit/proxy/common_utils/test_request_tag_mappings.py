@@ -1,22 +1,158 @@
 import json
 from types import SimpleNamespace
-from typing import cast
+from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import Request
 from pydantic import ValidationError
+from starlette.datastructures import Headers
 
 from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.tag import LiteLLM_TagTable
 from litellm.proxy._types import ConfigGeneralSettings, ProxyException
-from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-from litellm.proxy.common_utils.request_tag_mappings import is_baggage_mapped_route, resolve_baggage_tag_mappings
+from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body, read_request_body
+from litellm.proxy.common_utils.request_tag_mappings import (
+    is_baggage_mapped_route,
+    resolve_baggage_tag_mappings,
+    resolve_pattern_tag_mappings,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.types.proxy.request_tag_mappings import RequestTagMapping
+from litellm.types.proxy.request_tag_mappings import RequestPatternTagMapping, RequestTagMapping
+
+
+@pytest.mark.parametrize(
+    "agent,expected",
+    [("claude-code/1.0", (("litellm:budget:coding", True),)), ("claude-code/2.0", (("litellm:budget:coding", True),)), ("other/1.0", ())],
+)
+def test_user_agent_pattern_shares_one_budget_across_versions(
+    agent: str, expected: tuple[tuple[str, bool], ...]
+) -> None:
+    rules: Final = (
+        RequestPatternTagMapping(source="header", field="User-Agent", pattern="claude-code/*", tag="litellm:budget:coding"),
+    )
+    assert resolve_pattern_tag_mappings({"user-agent": agent}, {}, rules) == expected
+
+
+@pytest.mark.parametrize("metadata", [{"group": "engineering"}, '{"group": "engineering"}'])
+def test_body_patterns_match_nested_string_fields_without_changing_the_request(metadata: object) -> None:
+    body: Final = {"user": "external-42", "metadata": metadata, "count": 42}
+    rules: Final = (
+        RequestPatternTagMapping(source="body", field="user", pattern="external-*", tag="litellm:budget:external"),
+        RequestPatternTagMapping(source="body", field="metadata.group", pattern="eng*", tag="litellm:budget:engineering"),
+        RequestPatternTagMapping(source="body", field="count", pattern="*", tag="litellm:budget:numbers"),
+        RequestPatternTagMapping(source="body", field="missing", pattern="*", tag="litellm:budget:missing"),
+    )
+    assert resolve_pattern_tag_mappings({}, body, rules) == (("litellm:budget:external", True), ("litellm:budget:engineering", True))
+    assert body == {"user": "external-42", "metadata": metadata, "count": 42}
+
+
+def test_overlapping_patterns_apply_every_budget_once() -> None:
+    rules: Final = (
+        RequestPatternTagMapping(source="header", field="user-agent", pattern="tool/*", tag="litellm:budget:tools"),
+        RequestPatternTagMapping(source="body", field="user", pattern="qa-*", tag="litellm:budget:qa"),
+        RequestPatternTagMapping(source="body", field="user", pattern="*", tag="litellm:budget:tools"),
+    )
+    assert resolve_pattern_tag_mappings({"user-agent": "tool/2"}, {"user": "qa-user"}, rules) == (
+        ("litellm:budget:tools", True),
+        ("litellm:budget:qa", True),
+    )
+
+
+def test_repeated_header_values_share_the_same_pattern_budget() -> None:
+    rules: Final = (
+        RequestPatternTagMapping(source="header", field="X-Client", pattern="qa/*", tag="litellm:budget:qa"),
+    )
+    headers: Final = Headers(raw=[(b"x-client", b"qa/1"), (b"x-client", b"other")])
+    assert resolve_pattern_tag_mappings(headers, {}, rules) == (("litellm:budget:qa", True),)
+
+
+@pytest.mark.parametrize("source,field,pattern", [("query", "user", "*"), ("header", "", "*"), ("body", "user", "")])
+def test_invalid_patterns_are_rejected_at_config_validation(source: str, field: str, pattern: str) -> None:
+    with pytest.raises(ValidationError):
+        ConfigGeneralSettings.model_validate(
+            {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": pattern, "tag": "litellm:budget:qa"}]}
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_baggage", [False, True])
+@pytest.mark.parametrize(
+    "client_tags,expected_client_tags",
+    [(["client"], ("client",)), ({"group": "tools"}, ())],
+)
+@pytest.mark.parametrize(
+    "route,slot",
+    [("/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata"), ("/v1/responses", "litellm_metadata")],
+)
+async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budget(
+    route: str, slot: str, include_baggage: bool, client_tags: object, expected_client_tags: tuple[str, ...]
+) -> None:
+    from litellm import BudgetExceededError
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
+    from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
+    from litellm.proxy.proxy_server import ProxyConfig, proxy_logging_obj
+
+    body: Final = {"model": "qa-model", "metadata": {"tags": client_tags}}
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": json.dumps(body).encode()}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"user-agent", b"claude-code/qa"),
+                (b"baggage", b"app=cli"),
+            ],
+        },
+        receive,
+    )
+    data, parse_error = await _read_request_body_deferring_parse_failure(request)
+    assert parse_error is None
+    cache: Final = await _cache_with_tag(
+        LiteLLM_TagTable(
+            tag_name="litellm:budget:coding",
+            spend=11,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa-budget", max_budget=10),
+        )
+    )
+    LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(data, route)
+    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
+        request,
+        data,
+        {
+            **({"request_tag_mappings": [{"key": "app", "value": "cli", "tag": "app:cli"}]} if include_baggage else {}),
+            "request_pattern_tag_mappings": [
+                {"source": "header", "field": "user-agent", "pattern": "claude-code/*", "tag": "litellm:budget:coding"}
+            ],
+        },
+        MagicMock(),
+        cache,
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data=await read_request_body(request),
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="qa-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+    baggage: Final = ("app:cli",) if include_baggage else ()
+    assert tuple(enriched[slot]["tags"]) == (*expected_client_tags, *baggage, "litellm:budget:coding")
+    with pytest.raises(BudgetExceededError, match="Tag=litellm:budget:coding"):
+        await tag_max_budget_check_for_tags(
+            get_tags_from_request_body(data), MagicMock(), cache, proxy_logging_obj, None
+        )
 
 
 def test_accounting_enrichment_without_request_state_preserves_legacy_metadata():
@@ -190,9 +326,7 @@ async def test_budgeted_mapper_requires_a_database():
     request = Request({"type": "http", "headers": [(b"baggage", b"service=a")]})
     config = {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:", "require_budgeted_tag": True}]}
     with pytest.raises(ProxyException) as error:
-        await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
-            request, {}, config, None, MagicMock()
-        )
+        await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(request, {}, config, None, MagicMock())
     assert error.value.code == "503"
 
 
@@ -262,9 +396,7 @@ async def test_budgeted_mapper_admits_a_tag_with_a_max_budget_and_unbudgeted_rul
             {"key": "region", "tag_prefix": "region:"},
         ]
     }
-    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
-        request, data, config, MagicMock(), cache
-    )
+    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(request, data, config, MagicMock(), cache)
     assert data["metadata"]["tags"] == ["app:a", "region:sg"]
 
 

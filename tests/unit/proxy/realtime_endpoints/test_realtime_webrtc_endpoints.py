@@ -415,6 +415,32 @@ def test_realtime_calls_without_a_bearer_credential_returns_401(proxy_app: FastA
     assert response.json() == {"error": "Missing or invalid Authorization header"}
 
 
+def test_pattern_budgets_refuse_new_webrtc_calls(proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(
+        proxy_server.general_settings,
+        "request_pattern_tag_mappings",
+        [{"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": "litellm:budget:qa"}],
+    )
+    token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="qa-ephemeral",
+            model_id="qa-model",
+            user_id=None,
+            team_id=None,
+            expires_at=None,
+        )
+    )
+    response: Final = TestClient(proxy_app).post(
+        "/v1/realtime/calls",
+        headers={"Authorization": f"Bearer {token}"},
+        content=b"v=0\r\n",
+    )
+    assert response.status_code == 403, response.text
+    assert "Pattern budget assignments require HTTP inference" in response.text
+
+
 def test_realtime_calls_invalid_token_returns_401(proxy_app):
     """POST /v1/realtime/calls returns 401 with invalid Bearer token."""
     client = TestClient(proxy_app)
@@ -2350,3 +2376,61 @@ def test_a_webrtc_call_stays_on_the_deployment_that_minted_its_client_secret(
     minting_hosts: Final = hosts[0::2]
     assert hosts[1::2] == minting_hosts, "the SDP exchange must reach the account that minted the client secret"
     assert metered_on == [f"deployment-{host.split('.')[0].removeprefix('account-')}" for host in minting_hosts]
+
+
+def _realtime_calls_request() -> Mapping[str, object]:
+    token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="gpt-4o-realtime-preview",
+            user_id=None,
+            team_id=None,
+            expires_at=int(time.time()) + 3600,
+        )
+    )
+    return {"headers": {"Authorization": f"Bearer {token}"}, "content": b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\n"}
+
+
+@pytest.mark.parametrize(
+    ("route", "request_kwargs"),
+    [
+        pytest.param(
+            "/v1/realtime/client_secrets",
+            lambda: {"json": {"model": "gpt-4o-realtime-preview"}},
+            id="client_secrets",
+        ),
+        pytest.param("/v1/realtime/calls", _realtime_calls_request, id="calls"),
+        pytest.param(
+            "/v1/realtime/transcription_sessions",
+            lambda: {"json": {"input_audio_transcription": {"model": "gpt-realtime-whisper"}}},
+            id="transcription_sessions",
+        ),
+    ],
+)
+def test_a_guardrails_retry_after_reaches_the_realtime_client(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    request_kwargs: Callable[[], Mapping[str, object]],
+):
+    proxy_logging = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+        )
+    )
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
+    try:
+        response = TestClient(proxy_app, raise_server_exceptions=False).post(
+            route, **request_kwargs()
+        )
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 429
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers

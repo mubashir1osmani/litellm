@@ -4,6 +4,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from traceback import walk_tb
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
@@ -19,13 +20,14 @@ from typing_extensions import Never, ReadOnly
 
 from litellm._logging import verbose_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_TOOL_LISTING_TIMEOUT
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
     ModifyResponseException,
 )
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
@@ -346,6 +348,7 @@ if MCP_AVAILABLE:
         dispatch. An upstream 401 raised by the virtual ``mcp_tool_call`` propagates unhandled to the
         caller's ``except MCPUpstreamAuthError`` relay, the same as the direct call path."""
         from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+        from litellm.proxy.mcp_server.operations import mcp_search_spend_metadata
         from litellm.proxy.mcp_server.tool_search import (
             AGENT_SEARCH_TOOL_NAME,
             DEFAULT_AGENT_SEARCH_TOP_K,
@@ -365,6 +368,12 @@ if MCP_AVAILABLE:
                 detail={"error": "forbidden", "message": f"{tool_name} requires mcp_tool_search_enabled on the key"},
             )
         tool_arguments: Final = data.get("arguments") or _NO_TOOL_ARGUMENTS
+        spend_metadata_for: Final = partial(
+            mcp_search_spend_metadata,
+            request,
+            TypeAdapter(Mapping[str, object]).validate_python(data),
+            user_api_key_dict,
+        )
         if tool_name == AGENT_SEARCH_TOOL_NAME:
             return await handle_agent_search(
                 query=str(tool_arguments.get("query", "")),
@@ -372,6 +381,7 @@ if MCP_AVAILABLE:
                     tool_arguments.get("top_k", DEFAULT_AGENT_SEARCH_TOP_K), default=DEFAULT_AGENT_SEARCH_TOP_K
                 ),
                 user_api_key_dict=user_api_key_dict,
+                spend_metadata_for=spend_metadata_for,
             )
         if tool_name == SKILL_SEARCH_TOOL_NAME:
             return await handle_skill_search(
@@ -380,6 +390,7 @@ if MCP_AVAILABLE:
                     tool_arguments.get("top_k", DEFAULT_SKILL_SEARCH_TOP_K), default=DEFAULT_SKILL_SEARCH_TOP_K
                 ),
                 user_api_key_dict=user_api_key_dict,
+                spend_metadata_for=spend_metadata_for,
             )
         rest_client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
         (
@@ -398,6 +409,7 @@ if MCP_AVAILABLE:
                 mcp_server_auth_headers=virtual_mcp_server_auth_headers,
                 oauth2_headers=virtual_oauth2_headers,
                 raw_headers=virtual_raw_headers,
+                spend_metadata_for=spend_metadata_for,
             )
         # MCP_TOOL_CALL_TOOL_NAME: run the same pre-call pipeline as the normal path so the tool
         # execution is spend-logged and guardrail-checked.
@@ -1362,7 +1374,12 @@ if MCP_AVAILABLE:
             from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
 
             if tool_name in VIRTUAL_TOOL_NAMES:
-                return await _handle_virtual_mcp_tool(request, data, tool_name, user_api_key_dict)
+                body_without_server_guardrails: Final = {
+                    key: value for key, value in data.items() if key != MCP_SERVER_GUARDRAILS_KEY
+                }
+                return await _handle_virtual_mcp_tool(
+                    request, body_without_server_guardrails, tool_name, user_api_key_dict
+                )
 
             # Validate required parameters early
             server_id: Final[str | None] = body.get("server_id")

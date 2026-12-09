@@ -1936,6 +1936,33 @@ async def test_a_pass_through_route_registered_after_startup_joins_openai_routes
     assert result["is_proxy_admin"] is True
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.asyncio
+async def test_a_jwt_route_list_gets_nothing_from_a_route_group_scoped_by_http_method(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JWT route list matches by path alone, so a group that grants a path for one HTTP method is
+    not one it can name: naming the Skills Hub reading group opens no route, the delete on a
+    skill's path included."""
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    _serve_jwks(
+        monkeypatch,
+        LiteLLM_JWTAuth(
+            admin_jwt_scope="litellm_proxy_endpoints_access", admin_allowed_routes=["skill_hub_catalog_routes"]
+        ),
+    )
+    token: Final = _signed_jwt(
+        {"sub": "44a87a63-ab55-4785-b2af-3369eec8e139", "scope": "litellm_proxy_endpoints_access"}
+    )
+
+    with pytest.raises(Exception, match="Admin not allowed to access this route"):
+        await proxy_jwt.authorize(
+            core.proxy_settings(), token, "/skill-hub/skills/release-notes", method, provisioning=True
+        )
+
+
 def test_user_api_key_auth_end_user_str():
     from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -2783,7 +2810,7 @@ async def test_jwt_path_skips_user_model_budget_only_for_zero_spend_mcp_methods(
     )
     user_model_budget_check: Final = AsyncMock()
 
-    with patch("litellm.proxy.auth.host.steps.budgets.check_user_model_budget", user_model_budget_check):
+    with patch("litellm.proxy.auth.host.steps.budgets.enforce_user_model_budget", user_model_budget_check):
         result: Final = await user_api_key_auth_builder(
             request=request,
             api_key=f"Bearer {token}",
@@ -2895,6 +2922,25 @@ async def test_websocket_inference_is_denied_when_a_required_baggage_mapping_is_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source,field", [("header", "user-agent"), ("body", "metadata.group")])
+async def test_pattern_budgets_require_http_inference(monkeypatch: pytest.MonkeyPatch, source: str, field: str) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    sent: Final[list[Message]] = []
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": "*", "tag": "litellm:budget:qa"}]},
+    )
+    with pytest.raises(HTTPException, match="Pattern budget assignments require HTTP inference") as error:
+        await user_api_key_auth_websocket(_websocket_with_authorization(sent, f"Bearer {MASTER_KEY}"))
+
+    assert error.value.status_code == 403
+    assert sent == [{"type": "websocket.close", "code": status.WS_1008_POLICY_VIOLATION, "reason": ""}]
+
+
+@pytest.mark.asyncio
 async def test_websocket_invalid_key_is_rejected_before_the_required_baggage_mapping_denial():
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket_for_model
 
@@ -2932,6 +2978,191 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
     assert result is authorized
     assert http_auth.await_args.kwargs["api_key"] == "Bearer qa-key"
     assert messages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,body,allowed,public",
+    [
+        ("/v1/chat/completions", b'{"model":"qa-model"}', False, False),
+        ("/v1/chat/completions", b'{"model":"qa-model"}', False, True),
+        ("/queue/chat/completions", b'{"model":"qa-free-model"}', False, False),
+        ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"paid"}', False, False),
+        (
+            "/mcp-rest/tools/call",
+            b'{"name":"mcp_tool_call","arguments":{"tool_name":"paid","arguments":{"account":"qa-tenant"}}}',
+            False,
+            False,
+        ),
+        ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"free"}', True, False),
+    ],
+)
+async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: bytes, allowed: bool, public: bool
+) -> None:
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = mcp_server_manager.MCPServerManager()
+    manager.config_mcp_servers = {
+        "qa_tools": MCPServer(
+            server_id="qa_tools",
+            name="qa_tools",
+            url="https://example.invalid/mcp",
+            transport=MCPTransport.http,
+            mcp_info={
+                "server_name": "qa_tools",
+                "mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 0.5}},
+            },
+        )
+    }
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+
+    async def authenticate(request: StarletteRequest, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key)
+
+    tag: Final = "litellm:budget:qa"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag,
+            spend=11,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa", max_budget=10),
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(proxy_server, "premium_user", public)
+    queued: Final = path == "/queue/chat/completions"
+    rule: Final = (
+        {"source": "body", "field": "model", "pattern": "qa-paid-model", "tag": tag}
+        if queued
+        else {"source": "body", "field": "arguments.account", "pattern": "qa-tenant", "tag": tag}
+        if b'"mcp_tool_call"' in body
+        else {"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}
+    )
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "request_pattern_tag_mappings": [rule],
+            "public_routes": [path] if public else [],
+        },
+    )
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body}
+
+    request: Final = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": b"model=qa-paid-model" if queued else b"",
+            "headers": [(b"content-type", b"application/json"), (b"user-agent", b"qa/1")],
+        },
+        receive,
+    )
+    authorization: Final = "" if public else "Bearer qa-test-placeholder"
+    if allowed:
+        identity: Final = await user_api_key_auth(request=request, api_key=authorization)
+        assert identity.api_key is not None
+        return
+    error_message: Final = "^Request budget exceeded$" if public else f"Tag={tag}"
+    with pytest.raises(ProxyException, match=error_message) as error:
+        await user_api_key_auth(request=request, api_key=authorization)
+    assert error.value.code == "422"
+
+
+@pytest.mark.asyncio
+async def test_public_requests_reserve_only_the_matched_pattern_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.budget_reservation import release_unbound_budget_reservation
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
+
+    tag: Final = "litellm:budget:qa-public"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag, spend=0, litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa", max_budget=0.5)
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "qa-model",
+                "litellm_params": {
+                    "model": "openai/gpt-6.1-sol",
+                    "api_key": "qa-key",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.5,
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(proxy_server, "spend_counter_store", SpendCounterStore(connect(None).spend_counters()))
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "public_routes": ["/v1/chat/completions"],
+            "request_pattern_tag_mappings": [
+                {"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}
+            ],
+        },
+    )
+
+    async def admit() -> UserAPIKeyAuth:
+        async def receive() -> Message:
+            return {
+                "type": "http.request",
+                "body": b'{"model":"qa-model","messages":[{"role":"user","content":"Hi"}],"max_tokens":1}',
+            }
+
+        request: Final = StarletteRequest(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "headers": [(b"content-type", b"application/json"), (b"user-agent", b"qa/1")],
+            },
+            receive,
+        )
+        return await user_api_key_auth(request=request, api_key="")
+
+    results: Final = await asyncio.gather(admit(), admit(), return_exceptions=True)
+    accepted: Final = tuple(result for result in results if isinstance(result, UserAPIKeyAuth))
+    denied: Final = tuple(result for result in results if isinstance(result, ProxyException))
+    assert len(accepted) == len(denied) == 1, tuple(result.budget_reservation for result in accepted)
+    assert denied[0].code == "422"
+    assert str(denied[0]) == "Request budget exceeded"
+    reservation: Final = accepted[0].budget_reservation
+    assert reservation is not None
+    await release_unbound_budget_reservation(reservation)
+    next_request: Final = await admit()
+    assert next_request.budget_reservation is not None
+    await release_unbound_budget_reservation(next_request.budget_reservation)
 
 
 async def _auth_then_serve_chat(monkeypatch, general_settings, body, headers):
